@@ -4,7 +4,8 @@
 录像片段：录制区在本地卷上**循环保留最近 N 段**；值班员按**最新已录片号**申请保全
 「当段 + 前后各两段」共 5 段。保全按**去重片数限额**，重叠申请共用片段，尚未录制的
 片段也立即占用名额；缺旧片或名额不足时**整单退回**，录制与已受理单不受影响。受理单的
-片段会复制到独立保全库，即使从录制区被轮转删除，仍可取回**原始字节**；五段全部保全后
+片段**与录制区共用同一份原片**（开单与补片都不再另写一份），记录轮转或同号重传时把
+共用文件原子改名移入保全库，受理单始终能取回**当时保全的原始字节**；五段全部保全后
 才开放 ZIP 下载。
 
 ## 需求与实现对照
@@ -16,13 +17,15 @@
 | 按最新已录片号保全当段及前后各两段 | `GET /api/segments/latest` 取号；`POST /api/orders {"anchor_seq": k}` 预留 `[k-2, k+2]` |
 | 同号重提返回原单 | `orders.anchor_seq` 唯一约束；重复提交返回同一订单，HTTP 200 且 `"replayed": true`（首次为 201） |
 | 保全按片数限额 | `PRESERVE_QUOTA_SEGMENTS`，按所有已受理单窗口的**去重并集**计数 |
-| 重叠申请共用片段 | 名额按 `DISTINCT seq` 计；保全文件按片号内容寻址 `preserve/seg-<seq>.bin`，同一片只复制一次 |
+| 重叠申请共用片段 | 名额按 `DISTINCT seq` 计；保全以**共享引用**指向录制区原片，重叠单不会重复写、重复计费 |
 | 待录片段也占名额 | 建单时即写入 5 条 `order_segments`，未来片号立即进入名额并集 |
 | 缺旧片或名额不足整单退回 | 校验/配额检查在任何写入之前；失败返回 409（`missing_segments` / `quota_exceeded`），事务回滚，不留订单 |
 | 录制和已受理单照常 | 上传链路与下单链路解耦；拒绝不影响后续上传与既有订单（冒烟测试覆盖拒绝后继续上传 19/20） |
-| 轮转后仍能取回原字节 | 保全副本独立于 ring；`GET /api/segments/{seq}/raw` 与订单 ZIP 均从 `preserve/` 取字节，SHA-256 校验 |
+| 开单/补片共用录制区原片、零额外写盘 | `_register_shared_locked` 把 `ring/seg-<seq>.bin` 直接登记为保全源（`shared=1`），不复制 |
+| 轮转或同号重传后仍取回当时保全县字节 | 轮转/同号重传前 `_detach_shared_locked` 用 `os.replace` 把文件原子移入 `preserve/`（改名不重写），旧单字节不变 |
+| 旧卷可直接使用 | 启动时 `_migrate_schema` 为旧表补列；旧的独立副本记为 `shared=0`、`bytes_written=size`，继续可取回 |
 | 五段都保全后才开放下载 | `GET /api/orders/{id}/download` 在任一维段为 `pending` 时返回 409 `order_not_ready`；齐备后返回 ZIP（5 个原片 + `MANIFEST.json`） |
-| 查询当前占用名额与保全额外写入字节 | `GET /api/stats` → `preservation.used_segments` / `quota_segments` / `preserved_bytes_written`（保全库实际字节数） |
+| 查询名额占用、额外写入字节与保全独占比特 | `GET /api/stats` → `preservation.used_segments` / `quota_segments` / `preserved_bytes_written` / `preserved_bytes_extra` |
 | Docker Compose 启动 + 可操作样例 | `Dockerfile`、`docker-compose.yml`、`scripts/api_examples.sh`、`scripts/smoke_test.py` |
 
 ## 存储布局
@@ -31,15 +34,24 @@
 /data  （Compose 中绑定挂载到仓库 ./data；本地运行默认 ./data 或 DATA_DIR）
 ├── ring/                 # 录制区：只保留最近 N 段
 │   └── seg-000000000007.bin ... seg-000000000012.bin
-├── preserve/             # 保全库：每个被任一受理单覆盖的片号一份不可变副本
+├── preserve/             # 保全库：`shared=0` 的独占保全文件（轮转/重传时由改名而来）
 │   └── seg-000000000010.bin ...
 ├── tmp/                  # 上传分片、ZIP 导出临时文件（响应后删除）
 └── state.db              # SQLite：segments / preserved_segments / orders / order_segments / meta
 ```
 
-`ring/` 与 `preserve/` 完全独立：轮转只删 `ring/`，保全副本永久保留（直到卷被删除或
-人工清理）。`preserved_bytes_written = SUM(preserved_segments.size)`，即每增加一个
-**新的**保全片号所额外写入的录像字节；重叠单复用已有副本时不增加该计数。
+`ring/` 与 `preserve/` 共用字节：保全记录（`preserved_segments`）带 `shared` 标志。
+`shared=1` 时 `path` 指向仍在录制区的 `ring/seg-<seq>.bin`，**不占额外空间**；轮转或同号
+重传前用 `os.replace` 将其改名进 `preserve/` 并置 `shared=0`（改名不产生重写）。旧的
+独立副本（升级前的卷）保持 `shared=0`，开箱即用。
+
+统计口径：
+
+- `preserved_bytes_written`：保全累计**额外写入**的字节。共享引用为 0；轮转/重传的改名
+  也不计入；只有升级前的独立副本（`bytes_written=size`）计入。
+- `preserved_bytes_extra`：保全**当前独占**的录像字节，即 `SUM(shared=0 的 size)`；共享
+  片计 0，旧卷的独立副本与已改名的文件按片长计。
+- 失败的上传/开单不改变这两项（只统计已提交的数据）。
 
 ## 快速开始（Docker Compose，推荐）
 
@@ -123,20 +135,23 @@ curl -sS -i -X POST $BASE/api/orders \
 # 6) 五段未齐时下载 -> 409 order_not_ready
 curl -sS -i $BASE/api/orders/ORD-xxxx/download
 
-# 7) 继续录入 13、14；上传钩子自动把待录片段复制进保全库，订单变为 complete
+# 7) 继续录入 13、14；上传钩子把待录片段登记为保全（共用同一份原片），订单变为 complete
 
 # 8) 五段齐备后下载 ZIP（5 个原片 + MANIFEST.json，STORED 不压缩）
 curl -sS -L -OJ $BASE/api/orders/ORD-xxxx/download
 unzip -l ORD-xxxx-anchor-12-segments.zip
 unzip -t ORD-xxxx-anchor-12-segments.zip
 
-# 9) 单段原字节（保全副本优先；轮转后仍可取）
+# 9) 单段原字节（保全源优先；轮转/重传后仍可取）
 curl -sS $BASE/api/segments/10/raw -o seg-10.bin
 sha256sum seg-10.bin   # 与上传时响应的 sha256 一致
 
-# 10) 查询名额占用与保全额外写入字节
+# 10) 查询名额占用、额外写入字节与保全独占比特
 curl -sS $BASE/api/stats | jq '.preservation'
 ```
+
+一键脚本还演示了**同号重传**：对已被 O2 保全、仍在录制区的 16 号重传不同字节，
+然后下载 O2 证明五段仍是重传前保全的原片（轮转与重传均发生在下载之前）。
 
 ### 业务拒绝响应（均为整单退回，不产生订单）
 
@@ -160,7 +175,7 @@ curl -sS $BASE/api/stats | jq '.preservation'
 
 ```bash
 # 自包含端到端测试：自动用临时 DATA_DIR 拉起 uvicorn（N=6, 配额=8），
-# 跑 129 项断言（含全部拒绝分支、重叠/共享、轮转后字节校验、重启无关）
+# 跑 161 项断言（含全部拒绝分支、共享/重叠、轮转与同号重传后的字节校验、失败路径）
 python3 scripts/smoke_test.py
 
 # 对已运行的 Compose/本地服务跑同一套场景（配置需为 N=6、配额=8，与 compose 一致）
@@ -187,7 +202,7 @@ python3 scripts/make_clips.py --out /tmp/clips --count 21 --size 65536
 ```
 app/
   config.py      # 环境变量与路径
-  storage.py     # SQLite + 文件存储、轮转、保全复制、名额核算、ZIP 导出
+  storage.py     # SQLite + 文件存储、轮转/改名、共享保全登记、名额核算、ZIP 导出
   schemas.py     # 请求模型
   main.py        # FastAPI 路由
 scripts/

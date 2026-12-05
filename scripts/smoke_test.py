@@ -215,6 +215,7 @@ def run_scenario(http: Http, rep: Report, keep: int, quota: int,
     pres0 = stats.get("preservation", {})
     rep.check("initial quota used is 0", pres0.get("used_segments") == 0, str(pres0))
     rep.check("initial preserved bytes is 0", pres0.get("preserved_bytes_written") == 0)
+    rep.check("initial extra occupied bytes is 0", pres0.get("preserved_bytes_extra") == 0)
 
     # 1. Upload segments 1..12 ------------------------------------------------
     for seq in range(1, 13):
@@ -279,9 +280,12 @@ def run_scenario(http: Http, rep: Report, keep: int, quota: int,
     status, stats = http.json("GET", "/api/stats")
     p = stats["preservation"]
     rep.check("quota used == 5 (future 13/14 occupy slots)", p["used_segments"] == 5, str(p))
-    rep.check("preserved count == 3", p["preserved_segment_count"] == 3)
-    rep.check("extra preservation bytes == 3*size",
-              p["preserved_bytes_written"] == 3 * size, str(p["preserved_bytes_written"]))
+    rep.check("preserved count == 3 (10/11/12 share the ring files)",
+              p["preserved_segment_count"] == 3)
+    rep.check("preservation wrote no extra bytes (shared ring files)",
+              p["preserved_bytes_written"] == 0, str(p["preserved_bytes_written"]))
+    rep.check("preservation occupies no extra bytes yet",
+              p["preserved_bytes_extra"] == 0, str(p["preserved_bytes_extra"]))
     rep.check("reserved seqs == [10..14]", p["reserved_unique_seqs"] == [10, 11, 12, 13, 14])
 
     # 4. Same-number resubmit returns the original order --------------------
@@ -302,18 +306,41 @@ def run_scenario(http: Http, rep: Report, keep: int, quota: int,
               err.get("code") == "order_not_ready" and err.get("pending_seqs") == [13, 14],
               str(err))
 
-    # 6. Ingest the two future segments; fan-out copies complete O1 ---------
+    # 5b. A failed patch upload (empty body) writes nothing and leaves the
+    #     existing order and already-preserved originals untouched.
+    status, _ = http.request(
+        "PUT", "/api/segments/13", body=b"",
+        content_type="application/octet-stream",
+    )
+    rep.check("failed patch upload (empty body, seq13) -> 400",
+              status == 400, f"status={status}")
+    status, o1_fail = http.json("GET", f"/api/orders/{o1_id}")
+    rep.check("failed patch: existing order still queryable",
+              status == 200 and o1_fail.get("pending_seqs") == [13, 14],
+              f"status={status} {str(o1_fail)[:160]}")
+    status, raw10_fail = http.request("GET", "/api/segments/10/raw")
+    rep.check("failed patch: preserved original still retrievable",
+              status == 200 and raw10_fail == clips[10], f"status={status}")
+    status, stats = http.json("GET", "/api/stats")
+    p = stats["preservation"]
+    rep.check("failed patch: byte counters only count committed data",
+              p["preserved_bytes_written"] == 0 and p["preserved_bytes_extra"] == 0
+              and p["used_segments"] == 5, str(p))
+
+    # 6. Ingest the two future segments; sharing registers them for O1 -------
     status, body13 = http.upload_raw(13, clips[13])
-    rep.check("upload 13 -> 201 and fan-out copy",
-              status == 201 and body13.get("copied_to_preserve") == [13],
+    rep.check("upload 13 -> 201 and shares ring file with order",
+              status == 201 and body13.get("shared_to_preserve") == [13]
+              and body13.get("copied_to_preserve") == [],
               f"status={status} {str(body13)[:200]}")
     status, o1b = http.json("GET", f"/api/orders/{o1_id}")
     rep.check("O1 still waiting on 14",
               o1b.get("ready") is False and o1b.get("pending_seqs") == [14])
 
     status, body14 = http.upload_raw(14, clips[14])
-    rep.check("upload 14 -> 201 and fan-out copy",
-              status == 201 and body14.get("copied_to_preserve") == [14],
+    rep.check("upload 14 -> 201 and shares ring file with order",
+              status == 201 and body14.get("shared_to_preserve") == [14]
+              and body14.get("copied_to_preserve") == [],
               f"status={status} {str(body14)[:200]}")
     status, o1c = http.json("GET", f"/api/orders/{o1_id}")
     rep.check("O1 complete after 5/5",
@@ -321,8 +348,8 @@ def run_scenario(http: Http, rep: Report, keep: int, quota: int,
               and bool(o1c.get("completed_at")), str(o1c)[:300])
     status, stats = http.json("GET", "/api/stats")
     p = stats["preservation"]
-    rep.check("after O1 complete: preserved count 5 / bytes 5*size",
-              p["preserved_segment_count"] == 5 and p["preserved_bytes_written"] == 5 * size,
+    rep.check("after O1 complete: preserved count 5 / zero write bytes",
+              p["preserved_segment_count"] == 5 and p["preserved_bytes_written"] == 0,
               str(p))
 
     # 7. One more segment then overlapping O2 at latest=15 ------------------
@@ -348,24 +375,28 @@ def run_scenario(http: Http, rep: Report, keep: int, quota: int,
     rep.check("overlap union uses 8 unique seqs [10..17]",
               p["used_segments"] == 8 and p["reserved_unique_seqs"] == list(range(10, 18)),
               str(p))
-    rep.check("shared segments add no bytes: 6 preserved files / 6*size bytes",
-              p["preserved_segment_count"] == 6 and p["preserved_bytes_written"] == 6 * size,
+    rep.check("shared segments add no bytes: 6 preserved / 0 written bytes",
+              p["preserved_segment_count"] == 6 and p["preserved_bytes_written"] == 0,
               str(p))
 
     # 8. Finish O2's future segments ---------------------------------------
     for seq in (16, 17):
         status, body = http.upload_raw(seq, clips[seq])
-        rep.check(f"upload {seq} fans out to O2",
-                  status == 201 and body.get("copied_to_preserve") == [seq],
+        rep.check(f"upload {seq} shares ring file with O2",
+                  status == 201 and body.get("shared_to_preserve") == [seq]
+                  and body.get("copied_to_preserve") == [],
                   f"status={status} {str(body)[:160]}")
     status, o2done = http.json("GET", f"/api/orders/{o2_id}")
     rep.check("O2 complete", o2done.get("ready") is True and o2done.get("status") == "complete")
     status, stats = http.json("GET", "/api/stats")
     p = stats["preservation"]
-    rep.check("quota full: used=8/8 remaining=0; bytes=8*size",
+    rep.check("quota full: used=8/8 remaining=0; no extra writes",
               p["used_segments"] == 8 and p["remaining_segments"] == 0
-              and p["preserved_bytes_written"] == 8 * size and p["preserved_segment_count"] == 8,
+              and p["preserved_bytes_written"] == 0 and p["preserved_segment_count"] == 8,
               str(p))
+    rep.check("rotation detached 2 shared files -> 2*size extra bytes",
+              p["preserved_exclusive_count"] == 2
+              and p["preserved_bytes_extra"] == 2 * size, str(p))
 
     # 9. Rotate more; quota-exceeded order rejected in full -----------------
     status, b18 = http.upload_raw(18, clips[18])
@@ -417,8 +448,8 @@ def run_scenario(http: Http, rep: Report, keep: int, quota: int,
     status, stats = http.json("GET", "/api/stats")
     p = stats["preservation"]
     rep.check("O4 adds no quota slots (used stays 8)", p["used_segments"] == 8, str(p))
-    rep.check("O4 adds no preservation bytes (still 8*size)",
-              p["preserved_bytes_written"] == 8 * size, str(p))
+    rep.check("O4 adds no preservation write bytes (still 0)",
+              p["preserved_bytes_written"] == 0, str(p))
     rep.check("orders total=3 complete=3",
               p["orders_total"] == 3 and p["orders_complete"] == 3, str(p))
 
@@ -465,13 +496,41 @@ def run_scenario(http: Http, rep: Report, keep: int, quota: int,
     status, _ = http.request("GET", "/api/orders/ORD-DOES-NOT-EXIST/download")
     rep.check("unknown order download -> 404", status == 404)
 
+    # 15b. Same-number re-upload of a preserved, still-ringed segment must
+    #      keep the original preserved bytes for the accepted order, while
+    #      the ring takes the new bytes. No extra write is counted.
+    alt16 = bytearray(clips[16])
+    alt16[0] ^= 0xFF
+    alt16 = bytes(alt16)
+    status, reup = http.upload_raw(16, alt16)
+    rep.check("re-upload seq16 (same length, new bytes) -> 201",
+              status == 201 and reup.get("sha256") == hashlib.sha256(alt16).hexdigest(),
+              f"status={status} {str(reup)[:200]}")
+    status, raw16 = http.request("GET", "/api/segments/16/raw")
+    rep.check("after re-upload raw seq16 still serves originally preserved bytes",
+              status == 200 and raw16 == clips[16], f"status={status}")
+    status, stats = http.json("GET", "/api/stats")
+    p = stats["preservation"]
+    rep.check("re-upload detaches old ring file; no write bytes added",
+              p["preserved_bytes_written"] == 0
+              and p["preserved_exclusive_count"] >= 1, str(p))
+    status, zip2 = http.request("GET", f"/api/orders/{o2_id}/download")
+    rep.check("O2 download after same-number re-upload -> 200", status == 200,
+              f"status={status}")
+    if status == 200:
+        verify_zip_bytes(zip2, clips, [13, 14, 15, 16, 17], rep, "O2-zip-post-reupload")
+
     # 16. Final stats + on-disk layout (spawn mode only) --------------------
     status, stats = http.json("GET", "/api/stats")
     p = stats["preservation"]
     print("\n--- final /api/stats preservation block ---")
     print(json.dumps(p, indent=2, ensure_ascii=False))
     rep.check("final used unique seqs == 8", p["used_segments"] == 8)
-    rep.check("final extra bytes == 8*clip_size", p["preserved_bytes_written"] == 8 * size)
+    rep.check("final extra written bytes == 0 (all sharing/moves, no new writes)",
+              p["preserved_bytes_written"] == 0)
+    rep.check("final preservation-exclusive bytes == 7*clip_size (10..16 detached)",
+              p["preserved_exclusive_count"] == 7
+              and p["preserved_bytes_extra"] == 7 * size, str(p))
 
     if data_dir is not None:
         ring_files = sorted((data_dir / "ring").glob("seg-*.bin"))
@@ -479,19 +538,25 @@ def run_scenario(http: Http, rep: Report, keep: int, quota: int,
         leftovers = list((data_dir / "tmp").glob("*")) + list(
             (data_dir / "preserve").glob(".copy-*.tmp")
         )
-        rep.check("disk: ring has exactly 6 segment files", len(ring_files) == keep,
+        rep.check("disk: ring has exactly 6 segment files (16..21)",
+                  len(ring_files) == keep
+                  and [p.name for p in ring_files]
+                  == [f"seg-{s:012d}.bin" for s in range(16, 22)],
                   f"{[p.name for p in ring_files]}")
-        rep.check("disk: preserve has exactly 8 unique segment files (10..17)",
-                  len(pres_files) == 8
-                  and [p.name for p in pres_files] == [f"seg-{s:012d}.bin" for s in range(10, 18)],
+        rep.check("disk: preserve holds the 7 detached exclusive files (10..16)",
+                  len(pres_files) == 7
+                  and [p.name for p in pres_files]
+                  == [f"seg-{s:012d}.bin" for s in range(10, 17)],
                   f"{[p.name for p in pres_files]}")
         rep.check("disk: no temp/partial files left behind", leftovers == [], str(leftovers))
-        # Byte-level cross-check of every preserved file on disk.
+        # Byte-level cross-check of every exclusive preserved file on disk.
         disk_ok = all(
             (data_dir / "preserve" / f"seg-{s:012d}.bin").read_bytes() == clips[s]
-            for s in range(10, 18)
+            for s in range(10, 17)
         )
-        rep.check("disk: all preserved files byte-identical to uploads", disk_ok)
+        rep.check("disk: all exclusive preserved files byte-identical to uploads", disk_ok)
+        rep.check("disk: ring seq16 holds the re-uploaded bytes",
+                  (data_dir / "ring" / f"seg-{16:012d}.bin").read_bytes() == alt16)
 
 
 # --------------------------------------------------------------------------- #

@@ -87,12 +87,12 @@ show "curl -sS -o /dev/null -w '%{http_code}' $BASE_URL/api/orders/$O1_ID/downlo
 curl -sS -w ' -> HTTP %{http_code}\n' -o "$WORK/early.json" "$BASE_URL/api/orders/$O1_ID/download"
 jq . "$WORK/early.json"
 
-hr "9. 继续录制 13、14；上传钩子自动把它们写入保全库，O1 五段齐备"
+hr "9. 继续录制 13、14；上传钩子把待录片段登记为保全（共用录制区原片，零额外写盘）"
 for seq in 13 14; do
   name="clip-$(printf '%010d' "$seq").bin"
   curl -sS -X PUT "$BASE_URL/api/segments/$seq" \
     -H 'Content-Type: application/octet-stream' \
-    --data-binary "@$CLIP_DIR/$name" | jq -r '"  upload seq=\(.seq) copied_to_preserve=\(.copied_to_preserve) evicted=\(.evicted_seqs)"'
+    --data-binary "@$CLIP_DIR/$name" | jq -r '"  upload seq=\(.seq) shared_to_preserve=\(.shared_to_preserve) evicted=\(.evicted_seqs)"'
 done
 show "curl -sS $BASE_URL/api/orders/$O1_ID"
 curl -sS "$BASE_URL/api/orders/$O1_ID" | jq '{id, status, ready, completed_at, pending_seqs}'
@@ -105,18 +105,18 @@ curl -sS -o "$WORK/o2.json" -w 'create O2 -> HTTP %{http_code}\n' -X POST "$BASE
 O2_ID="$(jq -r '.id' "$WORK/o2.json")"
 jq '{id, window, status, ready, segments: [.segments[] | {seq, state}]}' "$WORK/o2.json"
 
-hr "11. 录完 16、17，O2 完成；查看名额与保全写入字节数"
+hr "11. 录完 16、17，O2 完成；查看名额、额外写入字节与保全独占比特"
 for seq in 16 17; do
   curl -sS -X PUT "$BASE_URL/api/segments/$seq" -H 'Content-Type: application/octet-stream' \
     --data-binary "@$CLIP_DIR/clip-$(printf '%010d' "$seq").bin" \
-    | jq -r '"  upload seq=\(.seq) copied_to_preserve=\(.copied_to_preserve) evicted=\(.evicted_seqs)"'
+    | jq -r '"  upload seq=\(.seq) shared_to_preserve=\(.shared_to_preserve) evicted=\(.evicted_seqs)"'
 done
 show "curl -sS $BASE_URL/api/stats | jq '.preservation'"
 curl -sS "$BASE_URL/api/stats" | jq '.preservation'
 
 hr "12. 名额已满（8/8）后申请 O3（anchor=18 → 16..20）→ 409 quota_exceeded，整单退回"
 curl -sS -X PUT "$BASE_URL/api/segments/18" -H 'Content-Type: application/octet-stream' \
-  --data-binary "@$CLIP_DIR/clip-$(printf '%010d' 18).bin" | jq -r '"  upload seq=\(.seq) evicted=\(.evicted_seqs)"'
+  --data-binary "@$CLIP_DIR/clip-$(printf '%010d' 18).bin" | jq -r '"  upload seq=\(.seq) evicted=\(.evicted_seqs) shared=\(.shared_to_preserve)"'
 show "curl -sS -X POST $BASE_URL/api/orders -d '{\"anchor_seq\": 18}'"
 curl -sS -o "$WORK/reject3.json" -w 'HTTP %{http_code}\n' -X POST "$BASE_URL/api/orders" \
   -H 'Content-Type: application/json' -d '{"anchor_seq": 18}'
@@ -128,6 +128,8 @@ for seq in 19 20; do
     --data-binary "@$CLIP_DIR/clip-$(printf '%010d' "$seq").bin" \
     | jq -r '"  upload seq=\(.seq) ring=\(.ring.oldest_seq)..\(.ring.newest_seq) count=\(.ring.segments)"'
 done
+show "curl -sS $BASE_URL/api/stats | jq '.preservation | {used_segments, preserved_bytes_written, preserved_bytes_extra, preserved_exclusive_count}'"
+curl -sS "$BASE_URL/api/stats" | jq '.preservation | {used_segments, preserved_bytes_written, preserved_bytes_extra, preserved_exclusive_count}'
 
 hr "14. 下载 O1 的五段 ZIP（此时 10..14 均已不在录制区）并逐字节校验"
 show "curl -sS -OJ $BASE_URL/api/orders/$O1_ID/download"
@@ -148,9 +150,42 @@ with zipfile.ZipFile(zip_path) as zf:
 print("ZIP 内五段全部与上传片段逐字节相同")
 PY
 
-hr "15. 单段原字节接口（保全副本优先）：GET /api/segments/10/raw"
+hr "15. 单段原字节接口（保全源优先）：GET /api/segments/10/raw"
 curl -sS "$BASE_URL/api/segments/10/raw" -o "$WORK/seq10.bin" -w 'HTTP %{http_code} bytes=%{size_download}\n'
 cmp "$WORK/seq10.bin" "$CLIP_DIR/clip-$(printf '%010d' 10).bin" && echo "seq=10 取回字节与原文件一致"
+
+hr "16. 同号重传：对仍在录制区、已被 O2 保全的 16 重传不同字节"
+# 生成一份内容不同、等长的 16 号片段，模拟现场采集端重发
+python3 - "$CLIP_DIR" <<'PY'
+import sys
+from pathlib import Path
+clip_dir = Path(sys.argv[1])
+data = bytearray((clip_dir / "clip-0000000016.bin").read_bytes())
+data[0] ^= 0xFF
+(clip_dir / "clip-0000000016-retransmit.bin").write_bytes(bytes(data))
+print(f"rebuilt seq16 alternate {len(data)} bytes")
+PY
+show "上传前后统计 + 重传 16 号不同的字节"
+curl -sS "$BASE_URL/api/stats" | jq '.preservation | {used_segments, preserved_bytes_written, preserved_bytes_extra}'
+curl -sS -X PUT "$BASE_URL/api/segments/16" -H 'Content-Type: application/octet-stream' \
+  --data-binary "@$CLIP_DIR/clip-0000000016-retransmit.bin" | jq -r '"  retransmit seq=\(.seq) sha=\(.sha256[0:16])... shared=\(.shared_to_preserve) evicted=\(.evicted_seqs)"'
+curl -sS "$BASE_URL/api/stats" | jq '.preservation | {used_segments, preserved_bytes_written, preserved_bytes_extra, preserved_exclusive_count}'
+
+hr "17. 重传后原单仍能下载当时保全的字节（O2 的 16 号应为重传前的原片）"
+curl -sS -L "$BASE_URL/api/orders/$O2_ID/download" -o "$WORK/o2.zip" -w 'download -> HTTP %{http_code}, %{size_download} bytes\n'
+python3 - "$WORK/o2.zip" "$CLIP_DIR" <<'PY'
+import hashlib, json, sys, zipfile
+zip_path, clip_dir = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zip_path) as zf:
+    manifest = json.loads(zf.read("MANIFEST.json"))
+    for item in manifest["segments"]:
+        seq = item["seq"]
+        got = zf.read(item["file"])
+        want = open(f"{clip_dir}/clip-{seq:010d}.bin", "rb").read()
+        assert got == want, f"seq {seq} byte mismatch after same-number retransmit"
+        assert hashlib.sha256(got).hexdigest() == item["sha256"]
+print("同号重传后 O2 内五段仍与最初上传字节一致")
+PY
 
 hr "完成。服务状态："
 curl -sS "$BASE_URL/api/stats" | jq '{ring: .ring, preservation: .preservation}'

@@ -1,79 +1,78 @@
-# 完工报告：输送带急停录像保全服务
+# 完工报告：输送带急停录像保全服务（共用原片版）
 
 日期：2026-12-05
-范围：FastAPI 服务 + 本地卷循环录制 + 急停保全（±2 段）+ 名额/字节统计 + Docker Compose + API 样例与实测。
+范围：FastAPI 服务 + 本地卷循环录制 + 急停保全（±2 段）+ 共用原片/零额外写盘 + 双字节统计 + Docker Compose + API 样例与实测。
 
 ---
 
-## 1. 实现内容
+## 1. 本次改动
 
-### 1.1 技术栈
+### 1.1 目标
 
-- 后端：Python 3.11（代码兼容 3.11/3.12）、FastAPI 0.165、Uvicorn 0.55、Pydantic v2、`python-multipart`；元数据用标准库 `sqlite3`（WAL 模式），不引入额外数据库服务。
-- 容器：`python:3.12-slim` + 单进程 Uvicorn；`docker-compose.yml` 绑定挂载 `./data:/data`，带 healthcheck。
-- 测试/样例：仅用 Python 标准库的 `scripts/smoke_test.py`（可自启服务器或对接外部服务）、`scripts/make_clips.py`（确定性等长合成片段）、`scripts/api_examples.sh`（curl + jq 全流程走查）、`scripts/run_local.sh`（无 Docker 本地启动）。
+原实现里，开单会把窗口内已录片段从 `ring/` **复制**一份到 `preserve/`，补片（上传钩子）
+同样复制；同一段往往被写两遍。本次改为：
 
-### 1.2 交付文件
+1. 开单、补片都直接**共用循环区的原片**，不再复制、省掉这次写盘。
+2. 轮转或同号重传后，原单仍能下载**当时保全的字节**。
+3. 重叠单按不同片号合计名额，待录片照算（原规则不变）。
+4. 旧卷（升级前已有独立副本）可直接使用。
+5. `/api/stats` 保留 `preserved_bytes_written`（额外写入字节），另报
+   `preserved_bytes_extra`（保全当前多占的录像字节）。
+6. 开单或补片失败时既有单照常查询、已保全原片仍可取回；两项字节统计只计已提交数据。
 
-| 文件 | 职责 |
+### 1.2 实现方式
+
+`preserved_segments` 从“一份独立副本”改为“一个保全字节源”，新增两列：
+
+| 列 | 含义 |
 | --- | --- |
-| `app/config.py` | 环境变量配置：`DATA_DIR`、`RING_KEEP_SEGMENTS`(N)、`PRESERVE_QUOTA_SEGMENTS`、`WINDOW_HALF` |
-| `app/storage.py` | 核心领域与存储：SQLite schema、环形轮转、保全复制、订单/幂等、名额并集核算、状态机、ZIP 导出、统计 |
-| `app/schemas.py` | `POST /api/orders` 请求模型（`anchor_seq` 可空，≥1） |
-| `app/main.py` | FastAPI 路由、流式上传（raw PUT 与 multipart POST）、错误码映射、ZIP/原字节下载、生命周期日志 |
-| `requirements.txt` | fastapi / uvicorn[standard] / python-multipart |
-| `Dockerfile` | 镜像构建、`/data` 卷、HEALTHCHECK、Uvicorn 启动命令 |
-| `docker-compose.yml` | 服务定义：`127.0.0.1:8000:8000`、演示配置 N=6/配额=8、`./data` 绑定卷、healthcheck |
-| `.dockerignore` / `.gitignore` | 排除 `.venv`、`data*`、`__pycache__` 等 |
-| `scripts/make_clips.py` | 生成严格等长、内容确定、带片号标记的测试片段与 `manifest.json` |
-| `scripts/smoke_test.py` | 129 项端到端断言；默认自启临时服务器，`--base-url` 对接已有服务 |
-| `scripts/api_examples.sh` | 可直接运行的 curl 操作样例（含拒绝分支与下载字节校验） |
-| `scripts/run_local.sh` | 本地虚拟环境一键启动（默认 N=6/配额=8，`DATA_DIR=./data-local`） |
-| `README.md` | 需求对照、快速开始、API 样例、配置表、测试说明 |
+| `shared` | 1 = 字节仍在录制区 `ring/seg-<seq>.bin`（共用，占 0 额外字节）；0 = 独占文件在 `preserve/` |
+| `bytes_written` | 该保全片实际额外写入的字节（共享登记 0；升级前旧副本为片长） |
 
-### 1.3 数据模型与存储不变量
+- **开单共用**：`create_order` 对窗口内已可取的片调用 `_register_shared_locked`，把
+  `ring/` 文件登记为保全源（`shared=1`），**零写盘**；未来片保持 `pending`，照常占名额。
+- **补片共用**：`commit_upload` 发现该片号被受理单覆盖时同样只登记共享，响应里
+  `shared_to_preserve=[seq]`，`copied_to_preserve` 为空。上传本身仍只写一次 `ring/`。
+- **轮转/同号重传保全**：
+  - 轮转前在独立事务里 `_detach_shared_locked` 用 `os.replace` 把共享文件**改名**进
+    `preserve/`（改名不重写），`shared=0`；随后才删除/覆盖 ring 文件。
+  - 同号重传时先对旧 ring 文件做同样的改名，再 `os.replace` 新上传进 `ring/`；原单的
+    `preserved_segments.path` 早已指向 `preserve/`，字节不变。
+  - 旧单的 ZIP/原字节接口都按 `preserved_segments.path` 取文件，不再假设
+    `preserve/seg-<seq>.bin`。
+- **失败不影响既有数据**：改名在独立事务中先提交；开单的缺片/配额检查在任何插入之前，
+  上传空体 400 在 `commit_upload` 之前返回。失败不会产生保全记录或改变字节统计。
+- **旧卷迁移**：`_init_schema` 后执行 `_migrate_schema`，补 `shared`/`bytes_written` 两列；
+  旧行默认 `shared=0`、并把 `bytes_written` 回填为 `size`（旧副本确实是真实写入）。
+- **统计口径**：
+  - `preserved_bytes_written = SUM(bytes_written)`：只统计保全产生的额外写入字节；
+    共享登记与轮转改名均为 0，升级前旧副本按片长计。
+  - `preserved_bytes_extra = SUM(shared=0 的 size)`：保全**当前独占**的录像字节；共享片
+    计 0，旧卷独立副本与已改名文件按片长计。
+  - 另返回 `preserved_exclusive_count`（独占片数）便于核对。
+- 订单详情每个片段新增 `shared_with_ring`，可见当前是否仍共用录制区文件。
 
-```
-DATA_DIR/
-  ring/seg-<seq:012d>.bin      # 录制区：SQLite segments 表登记当前在场片段
-  preserve/seg-<seq:012d>.bin  # 保全库：preserved_segments 表，每个片号至多一份
-  tmp/                         # 上传 .part、保全 .copy-*.tmp、导出 *.zip（即用即删）
-  state.db                     # meta(latest_seq) / segments / preserved_segments / orders / order_segments
-```
+### 1.3 需求对照（更新后）
 
-- `orders.anchor_seq` 唯一 → **同号重提返回原单**（`create_order` 先查 anchor，命中即返回 `replayed=true`）。
-- `order_segments(order_id, seq, offset)` 记录每单 5 个片号及相对锚点偏移（-2..+2）；**未来片号在建单时即写入**，因此立即占用名额。
-- 名额 = `SELECT COUNT(DISTINCT seq) FROM order_segments`（所有已受理单窗口的并集）。新单增量 = 窗口中不在并集内的片号数；`used + new_unique > 配额` 即整单拒绝。
-- 保全字节数 = `SELECT COALESCE(SUM(size),0) FROM preserved_segments`：每个唯一片号只在首次需要时把 `ring/` 字节**复制**一份到 `preserve/`（临时文件 + `os.replace` 原子落盘，复制时重算 SHA-256 与上传校验比对）；重叠单复用同一副本，不重复写、不重复计字节。
-- 订单状态：5 个片号全部出现在 `preserved_segments` 时置 `complete` 并记 `completed_at`；下载接口以此为门禁。
-- 所有写操作在单进程 `threading.RLock` + 单 SQLite 连接 + `BEGIN IMMEDIATE` 事务中完成，异常回滚；文件先写临时名再原子 rename。
+| 需求 | 实现 |
+| --- | --- |
+| 开单/补片共用循环区原片、省一次写盘 | 共享登记（`shared=1`），不复制；上传响应含 `shared_to_preserve` |
+| 轮转或同号重传后原单可取回当时字节 | 轮转/重传前 `os.replace` 改名进 `preserve/`，ZIP 按登记路径读取 |
+| 重叠单按不同片号合计名额，待录照算 | `DISTINCT seq FROM order_segments`，建单即写入 5 条预留 |
+| 旧卷可直接使用 | `_migrate_schema` 补列并回填；旧独立副本继续可下载 |
+| 保留额外写入字节、另报保全多占字节 | `preserved_bytes_written` + `preserved_bytes_extra` |
+| 失败时既有单可查、原片可取、统计只计已提交 | 校验前置 + 改名独立提交 + 统计来自已提交记录 |
+| Docker Compose + API 演示 | `docker compose up -d --build`；`scripts/api_examples.sh` 覆盖开单/补片/轮转/同号重传 |
 
-### 1.4 关键流程
+### 1.4 涉及文件
 
-1. **上传**：`PUT /api/segments/{seq}` 以 `request.stream()` 分块落 `tmp/*.part` 并流式 SHA-256（大片段不占内存）；`anyio.to_thread` 调 `commit_upload`：rename 进 ring → upsert `segments` → 更新 `latest_seq` → **先**把该片扇出复制给所有覆盖它的待录订单 → 按 `latest-N` 删除超限 ring 文件与记录 → 刷新相关订单完成状态 → 提交。multipart 路径等价。
-2. **下单**：校验 anchor ≥ 3 → 计算窗口 → 幂等查询 → **缺旧片检查**（窗口内 `seq ≤ latest_seq` 的片号必须在 `segments`(ring) 或 `preserved_segments` 中，否则 `missing_segments` 409）→ **名额并集检查**（否则 `quota_exceeded` 409）→ 插入订单与 5 条预留 → 把当前已在场的旧片立即复制进保全库 → 刷新状态。拒绝路径在任何插入前抛错并回滚，**不留订单、不动计数**。
-3. **下载**：未齐 → 409 `order_not_ready` 带 `pending_seqs`；齐备 → 用 `zipfile`（`ZIP_STORED`，视频字节不再压缩、保证原样）打包 5 个 `segments/seg-<seq>.bin` 与 `MANIFEST.json`（订单号、锚点、每片 size/sha256）到 `tmp/`，`FileResponse` 返回后由 `BackgroundTask` 删除临时 zip。
-4. **取原字节**：`GET /api/segments/{seq}/raw` 优先返回 `preserve/` 副本，其次 ring 副本；Starlette `FileResponse` 支持 Range。
-
-### 1.5 API 一览
-
-| 方法路径 | 说明 | 关键状态码 |
-| --- | --- | --- |
-| `GET /api/health` | 健康检查（DB 探活 + latest） | 200 |
-| `GET /api/stats` | ring 概况 + 名额占用/剩余/并集片号 + 保全片数与**额外写入字节** + 订单数 | 200 |
-| `GET /api/segments/latest` | 最新已录片号与下一片号 | 200 |
-| `GET /api/segments` | 当前 ring 片段清单 | 200 |
-| `GET /api/segments/{seq}` | 单片元数据与所在位置（ring/preserve） | 200 |
-| `GET /api/segments/{seq}/raw` | 原始字节（保全优先） | 200/404 |
-| `PUT /api/segments/{seq}` | 原始字节上传 | 201/400 |
-| `POST /api/segments` | multipart 上传（`seq`+`file`） | 201/400 |
-| `POST /api/orders` | 申请保全 `{anchor_seq?}`；同号重提原单 | 201/200/400/409 |
-| `GET /api/orders` | 全部订单及每片状态 | 200 |
-| `GET /api/orders/{id}` | 订单详情（窗口、5 片 state/size/sha、ready） | 200/404 |
-| `GET /api/orders/{id}/download` | 五段齐备后的 ZIP | 200/409/404 |
-| `GET /docs` | FastAPI 交互式文档 | — |
-
-业务错误统一为 `{"detail": {"code": ..., ...}}`，错误码：`missing_segments`、`quota_exceeded`、`order_not_ready`、`order_not_found`、`segment_not_found`、`invalid_anchor`、`empty_segment`、`upload_rejected`、`no_recorded_segment`。
+- `app/storage.py`：共享登记、改名保全、迁移、按登记路径取字节、双字节统计、订单详情
+  `shared_with_ring`。
+- `scripts/smoke_test.py`：断言改为共享/零写入口径，新增失败路径、轮转改名、同号重传、
+  字节一致性与统计一致性检查（129 → 161 项）。
+- `scripts/api_examples.sh`：输出改用 `shared_to_preserve`，新增同号重传与重传后下载校验。
+- `README.md`：存储布局、统计口径、需求对照与样例说明。
+- `docs/REPORT.md`：本报告。
 
 ---
 
@@ -81,176 +80,108 @@ DATA_DIR/
 
 ### 2.1 测试环境
 
-- 沙箱：Debian 12 (bookworm)，Linux 7.0；普通用户 `node`（无 sudo）。
-- 运行时：Python 3.11.2 + 项目内 `.venv`（经 get-pip 引导）安装 `fastapi 0.165.2`、`uvicorn 0.55.0`、`pydantic 2.14.4`、`python-multipart 0.0.34`、`PyYAML`。
-- 工具：curl 7.88.1、jq 1.7（`/usr/bin/jq`）、bash。
-- **限制：本沙箱没有 Docker 运行时**——`docker`/`dockerd`/`podman`/`nerdctl` 均不在 PATH，`/var/run/docker.sock` 不存在，也无 root 安装守护进程。因此未能在此环境实际执行 `docker compose up`；第 2.5 节给出替代验证与在有 Docker 环境的复跑命令。
+- Debian 12（bookworm），Linux 7.0，Python 3.11.2；测试用临时 venv 安装
+  `fastapi 0.165.2`、`uvicorn 0.55.0`。
+- **本沙箱没有 Docker 运行时**（`docker` 不在 PATH、无 `/var/run/docker.sock`，非 root），
+  因此 `docker compose up` 未能实际执行；Compose/Dockerfile 做结构核对，功能用本地
+  Uvicorn 以 compose 相同配置（N=6、配额=8）实测，见 3.1。
 
-### 2.2 自动化端到端冒烟（自包含模式）
-
-命令：
-
-```bash
-.venv/bin/python scripts/smoke_test.py
-```
-
-脚本自动用临时 `DATA_DIR` 拉起 `uvicorn app.main:app`（`RING_KEEP_SEGMENTS=6`、
-`PRESERVE_QUOTA_SEGMENTS=8`），生成 21 个严格 64 KiB 的确定性片段，按业务剧本操作并
-逐断言校验，结束后关闭服务器。结果（末次改动后复跑）：
-
-```
-SMOKE RESULT: 129/129 checks passed, 0 failed
-ALL KEY OPERATIONS VERIFIED
-EXIT=0
-```
-
-覆盖的关键操作（全部 PASS）：
-
-- 1..12 段 raw PUT 全部 201 且响应 SHA-256 与本地一致；第 7 段起每次轮转淘汰 1 段；
-  到 12 时 ring 恰为 `[7..12]` 共 6 段、`ring.bytes=393216=6×65536`。
-- **缺旧片整单退回**：`POST /api/orders {"anchor_seq":5}` → 409
-  `missing_segments`，`missing_seqs=[3,4,5,6]`、`window=[3..7]`、`latest_seq=12`；
-  退回后 `orders_total=0`、`used=0`、`preserved_bytes_written=0`（无任何副作用）。
-- **正常建单 O1 anchor=12** → 201，窗口 `[10..14]`；旧片 10/11/12 立即 `preserved`
-  且 sha/size 正确，未来片 13/14 为 `pending` 但已计入名额：`used=5`、
-  `preserved_count=3`、`preserved_bytes=196608=3×64KiB`。
-- **同号重提**：再次 `anchor_seq=12` → 200、同一订单 ID、`replayed=true`；`GET` 详情一致。
-- **下载门禁**：五段未齐时下载 → 409 `order_not_ready`，`pending_seqs=[13,14]`。
-- 上传 13、14 时响应 `copied_to_preserve=[13]`/`[14]`（上传钩子扇出），O1 转
-  `complete`；统计变为 5 片 / 327680 字节。
-- **重叠单 O2 anchor=15**（窗口 `[13..17]`，与 O1 共用 13/14）→ 201；建单时 13/14
-  复用已有副本、15 当场复制、16/17 待录；并集 `[10..17]` 共 8 个去重片号，
-  `used=8`，而保全文件只有 6 个、字节 393216（共享不重复写）。
-- 录完 16/17 后 O2 complete，`used=8/remaining=0`、`preserved_count=8`、
-  `preserved_bytes_written=524288=8×64KiB`。
-- 上传 18 触发 `evicted_seqs=[12]`；**名额不足整单退回**：O3 `anchor=18` → 409
-  `quota_exceeded`，明细 `used=8, new_unique=[18,19,20], would_use=11`；订单列表仍只有
-  anchor 12、15 两单，配额计数不变。
-- **被拒后录制照常**：继续上传 19、20 均 201；ring 变为 `[15..20]` 6 段。
-- **满额下完全重叠单 O4 anchor=14**（窗口 `[12..16]` 全在并集且已保全）→ 201 且立即
-  `complete`；`used` 仍为 8、保全字节仍为 524288（重叠共用、零额外写入）；重提返回同单。
-- **轮转后取原字节**：此时 O1 的 10..14 已全部离开 ring（ring 为 15..20）。下载 O1 ZIP
-  → 200，`zipfile.testzip()=None`，含 `MANIFEST.json` 与 5 个成员；逐成员与上传原片
-  字节相等、SHA-256 与 manifest 一致。O4 ZIP 同样校验 `[12..16]` 全一致。
-- `GET /api/segments/10/raw`（已轮转、有保全副本）字节 == 原片；`/20/raw`（仍在 ring）
-  一致；`/9/raw`（轮转且从未保全）→ 404。
-- **multipart 上传** seq=21 → 201 `ingest=multipart`，raw 取回字节一致。
-- 错误分支：`anchor=1` → 400 `invalid_anchor`（min_anchor=3）；`anchor=0` → 422；
-  未知订单详情/下载均 404。
-- **磁盘布局核对（自包含模式）**：`ring/` 恰 6 个 `seg-*.bin`（16..21）；
-  `preserve/` 恰 8 个文件（10..17）；`tmp/` 与 `.copy-*.tmp` 无残留；8 个保全文件
-  全部与上传字节相同。
-
-### 2.3 外部模式（对接已运行服务，等价于对 Compose 栈测试）
-
-另起一个全新数据目录的服务器于 `127.0.0.1:18081`（同样 N=6/配额=8），执行：
+### 2.2 自包含端到端冒烟
 
 ```bash
-.venv/bin/python scripts/smoke_test.py --base-url http://127.0.0.1:18081
-# SMOKE RESULT: 125/125 checks passed, 0 failed   （少 4 项仅自包含模式才有的宿主机磁盘检查）
+/tmp/vpvenv/bin/python scripts/smoke_test.py
 ```
 
-### 2.4 curl 可操作样例实跑
+结果：
 
-对全新数据目录启动服务（与 `docker-compose.yml` 相同的 6/8 配置），执行
-`bash scripts/api_examples.sh`（脚本自动生成 21 个 64 KiB 片段），结果
-`SCRIPT_EXIT=0`，日志中无 `parse error`/`No such file`/`curl:`/`Traceback`。
-关键 HTTP 序列与输出：
+```
+SMOKE RESULT: 161/161 checks passed, 0 failed
+```
+
+覆盖的关键点（全部 PASS）：
+
+- 1..12 上传、轮转保持 6 段；缺旧片整单 409 后 `orders_total/used/bytes` 仍为 0。
+- O1（anchor=12）：10/11/12 立即 `preserved` 且 `shared_with_ring=true`，
+  `preserved_bytes_written=0`、`preserved_bytes_extra=0`；13/14 pending 占名额。
+- 同号重提返回原单；未齐下载 409。
+- **补片共享**：上传 13/14 响应 `shared_to_preserve=[13]/[14]`、
+  `copied_to_preserve=[]`，O1 complete，两个字节统计仍为 0。
+- **失败路径**：向 13 上传空体 → 400；O1 仍可查询（pending `[13,14]`）、
+  `seq 10 raw` 字节可取回、`used=5` 且两项字节统计未变。
+- **重叠 O2**（anchor=15）：13/14 复用，15 共享登记；并集 8 个片号。
+- 上传 18 轮转淘汰 12，触发改名：`preserved_exclusive_count=2`、
+  `preserved_bytes_extra=2×64KiB`、`preserved_bytes_written=0`。
+- 名额不足后继续上传 19/20 照常；满额完全重叠 O4 接受且零新增字节。
+- **轮转后下载**：O1 五段 10..14 已全部离开 ring，ZIP 200、`testzip=None`，
+  五段与上传原片逐字节一致；`seq 10 raw` 一致，`seq 9 raw` 404。
+- **同号重传**：对仍被 O2 保全的 16 重传等长不同字节 → 201；`raw 16` 仍返回
+  **最初保全字节**；`preserved_bytes_written` 仍为 0（改名不计写入，
+  `preserved_bytes_extra` 增加该片一次）；O2 ZIP 五段仍与最初上传一致。
+- multipart 上传、400/404 分支、最终磁盘布局（ring 6 个、preserve 7 个独占文件、
+  无临时残留）均通过。
+
+### 2.3 旧卷迁移实测
+
+用旧 schema 手工构造一卷：ring 8..13、`preserve/` 独立副本 8..12、一张 complete 单
+（anchor=10），无新列。用新代码启动：
+
+- `stats`：`preserved_bytes_written=327680=5×64KiB`、`preserved_bytes_extra=327680`，
+  旧单 `complete/ready`，`raw 8` 指向 `preserve/seg-8.bin`。
+- 新建 anchor=13 单（窗口 11..15）：11/12 复用旧独立副本（`shared_with_ring=false`），
+  13 登记共享（`shared=true`），14/15 pending；名额 8/8。
+- 继续上传 14..19：8/9 在轮转时改名（`evicted=[8]`/`[9]`），旧单 O ZIP 五段仍与
+  最初字节逐字节一致；最终 ring 14..19、独占 8..13 共 6 个文件。
+
+说明旧卷无需迁移脚本人工干预，历史副本参与两个统计且不影响新逻辑。
+
+### 2.4 curl 样例实跑（Compose 同配置）
+
+对全新数据目录起 Uvicorn（N=6、配额=8），执行
+`BASE_URL=http://127.0.0.1:18082 bash scripts/api_examples.sh`，`EXIT=0`。关键输出：
 
 | 步骤 | 结果 |
 | --- | --- |
-| 健康检查 / 初始 stats | 200；`used=0, bytes=0` |
-| 上传 1..12 | 全部 201，`ring_count` 1→6 并保持 6；SHA 与生成器一致 |
-| `GET /segments/latest` | `latest_seq=12` |
-| `POST /orders {anchor:5}`（旧片已轮转） | **HTTP 409** `missing_segments`，`missing_seqs=[3,4,5,6]` |
-| `POST /orders {anchor:12}` | **HTTP 201**，O1 窗口 `[10..14]`，10/11/12 preserved、13/14 pending |
-| 同号重提 anchor=12 | **HTTP 200**，`{id: <同一ID>, anchor_seq:12, replayed:true}` |
-| 未齐下载 O1 | **HTTP 409** `order_not_ready`，`pending_seqs=[13,14]` |
-| 上传 13/14 | `copied_to_preserve=[13]`、`[14]`，evicted `[7]`、`[8]`；O1 complete |
-| 上传 15 + O2 anchor=15 | 上传后 ring `10..15 count=6`；建单 **HTTP 201**，窗口 `[13..17]` |
-| 上传 16/17 | 扇出 `[16]`/`[17]`，淘汰 `[10]`/`[11]`；stats `used=8`、`preserved_bytes_written=524288`、`orders_complete=2` |
-| 上传 18 | `evicted=[12]` |
-| O3 anchor=18 超配额 | **HTTP 409** `quota_exceeded`：`8/8 used, adds 3 new unique -> 11/8` |
-| 上传 19/20（拒绝后照常） | ring 依次 `14..19 count=6`、`15..20 count=6` |
-| 下载 O1 ZIP（10..14 已离 ring） | **HTTP 200，329722 字节**；Python 校验 5 个成员均与 `/tmp/conveyor-clips` 原片逐字节相同，manifest SHA 全部匹配，输出 `ZIP 内五段全部与上传片段逐字节相同` |
-| `GET /segments/10/raw` + `cmp` | **HTTP 200, 65536 bytes**；`seq=10 取回字节与原文件一致` |
-| 最终 stats | ring `segments=6, oldest=15, newest=20, bytes=393216`；preservation `quota=8, used=8, remaining=0, seqs=[10..17], count=8, bytes=524288, orders_total=2, complete=2` |
+| 初始/拒绝后统计 | `used=0, written=0, extra=0`；缺片 409 后仍为 0 |
+| O1 anchor=12 | 201，10/11/12 preserved（共享），13/14 pending；两项字节 0 |
+| 补片 13/14 | 201，`shared_to_preserve=[13]/[14]`，O1 complete |
+| 重叠 O2 anchor=15 | 201，13/14 复用、15 共享；`used=8` |
+| 录完 16/17 | `preserved_bytes_written=0`、`preserved_bytes_extra=131072`（2 片已轮转改名） |
+| O3 anchor=18 | 409 quota_exceeded（8/8，新增 3 → 11/8） |
+| 轮转后（19/20） | `used=8, written=0, extra=327680`（5 片独占） |
+| O1 ZIP | 200，329722 字节，五段与上传原片逐字节一致 |
+| `seq 10 raw` | 200，65536 字节，`cmp` 一致 |
+| 同号重传 16 | 201 新 SHA；重传后 `extra=393216`、`written` 仍 0 |
+| 重传后 O2 ZIP | 200，五段仍与**最初**上传字节一致 |
 
-> 过程中曾有一版样例脚本把硬编码文件名的零填充多写了一位（12 位而非生成器的 10 位），
-> curl 读到空体，服务端正确返回 400 `empty_segment`（顺带验证了空体拦截）；修正脚本后
-> 全新重跑得到上表的干净结果。应用本身在两次 129/129 与 125/125 中未发现缺陷。
+### 2.5 静态核对
 
-### 2.5 重启持久性（模拟 Compose 卷重启）
-
-对 `DATA_DIR=/workspace/data-local`（已由 2.4 走查写入 2 单、保全 10..17）的运行实例
-发 SIGTERM 停止，再用**同一数据目录**重启 Uvicorn：
-
-- 重启前 `GET /api/orders`、`GET /api/stats` 存盘；重启后再次获取，
-  `diff` 结果为 **`ORDERS JSON IDENTICAL AFTER RESTART`** 与
-  **`STATS JSON IDENTICAL AFTER RESTART`**（订单 ID `ORD-F38EE1CA0A3E`/
-  `ORD-7459B83A8F63`、状态 complete、`completed_at` 均保留）。
-- 重启后重新下载 O1 ZIP，5 段（10..14）仍与上传原片逐字节一致
-  （`RESTART DURABILITY + BYTE RETRIEVAL VERIFIED`）。
-
-这验证了 SQLite 元数据与 `ring/`、`preserve/` 文件在进程重启/容器重建后随卷保留。
-
-### 2.6 静态核对
-
-- `.venv/bin/python -m py_compile app/*.py scripts/*.py` → `PY COMPILE OK`。
-- `bash -n scripts/api_examples.sh scripts/run_local.sh` → `BASH SYNTAX OK`。
-- `yaml.safe_load(docker-compose.yml)` → `YAML OK: ['video-preserve']`。
-- `app.storage` 导入正常，`ArchiveStore` 仅定义一次，路由/存储无重复定义。
-- `git status --short` 显示全部交付物为新增未跟踪文件（初始提交为空仓库）；
-  `.venv/`、`data-local/`、`__pycache__/` 均被 `.gitignore` 忽略（`git check-ignore` 确认）。
-
-### 2.7 在有 Docker 的环境复跑（建议验收命令）
-
-```bash
-docker compose up -d --build
-curl -sS http://127.0.0.1:8000/api/health
-bash scripts/api_examples.sh                                   # curl 全流程
-python3 scripts/smoke_test.py --base-url http://127.0.0.1:8000 # 期望 125/125
-docker compose logs --tail=100 video-preserve
-docker compose down            # 保留 ./data；加 -v 清除卷
-```
+- `python -m py_compile app/*.py scripts/*.py` 通过；`bash -n scripts/api_examples.sh` 通过。
+- 无残留 `_copy_ring_to_preserve_locked` 调用；`copied_to_preserve` 仅作为兼容字段返回空列表。
+- 冒烟结束后断言 `tmp/` 与 `*.copy-*.tmp` 无残留。
 
 ---
 
-## 3. 未完成项与限制（如实说明）
+## 3. 未完成项与限制
 
-1. **Docker Compose 未在本沙箱实际启动**：环境无 Docker CLI/守护进程/socket 且非 root，
-   无法执行 `docker compose up --build`。已完成的等价验证：镜像内启动命令
-   `uvicorn app.main:app --host 0.0.0.0 --port 8000` 与本地实测命令仅 host 不同；
-   依赖在同版本 Python 上安装并跑通全部功能；Compose YAML 与 Dockerfile 通过语法/结构
-   核对。建议在具备 Docker 的环境按 2.7 复跑验收（外部模式冒烟默认 6/8 与 compose 一致）。
-2. **无鉴权/加密/多租户**：API 裸奔，Compose 默认仅绑定 `127.0.0.1`；生产部署需在前面
-   加反向代理、认证（如值班系统 SSO/Token）与 HTTPS，并按需把端口改为内网地址。
-3. **单通道模型**：按需求只处理一路、全局连续片号；没有 `channel_id` 概念，多输送带/
-   多通道需要扩展 schema 与配额维度。
-4. **不强制片段等长**：服务把片段体当不透明字节存储，等长是采集端契约；测试用等长合成
-   片段验证了按片计数的字节核算。若需要服务端门禁，可加 `EXPECTED_SEGMENT_BYTES`
-   （长度不符返回 400 `segment_length_mismatch`），目前未实现。
-5. **保全单无生命周期管理**：受理单永久保留、没有删除/过期/取消接口，名额只增不减；
-   重叠共用可显著降低增量，但长期运行仍需配额规划或增加管理员删除订单并按并集重算名额
-   的能力（当前配额模型支持重算，缺管理接口）。
-6. **下载物为原始片段 ZIP**：未做视频拼接/转码（如合并 MP4、生成 HLS/预览）；ZIP 内附
-   `MANIFEST.json` 与 SHA-256 供核验。
-7. **上传为单段整流式临时文件 + 原子 rename**：未实现分片上传/断点续传；极大片段受
-   反向代理 body 限制与磁盘空间约束，适合“等长短片段、逐段 PUT”的现场采集模式。
-8. **单实例存储**：SQLite + 本地卷 + 进程内锁面向单机 Compose 部署；水平扩展需换
-   Postgres/对象存储与分布式锁。
-9. **测试素材为合成字节**：未用真实编码视频验证播放器兼容性；由于全程字节透传并校验
-   哈希，原片的编码格式不受服务影响。
-10. 未创建 git 提交（用户未要求）；所有改动目前在工作区，可按需要 `git add` 后提交。
+1. **Docker Compose 未在本沙箱实际启动**：无容器运行时且非 root。已用与 compose 相同的
+   环境变量在本地 Uvicorn 实测；请在具备 Docker 的机器上执行
+   `docker compose up -d --build` 后按 README 走查（外部模式冒烟默认 6/8）。
+2. **改名依赖同一文件系统**：`ring/` 与 `preserve/` 都在 `DATA_DIR` 下，`os.replace`
+   原子且在典型卷内为改名；若未来把两目录挂到不同文件系统，需改为复制+校验。
+3. **极端崩溃窗口**：文件改名与数据库更新跨两个事务；进程在两次提交之间被杀时可能出现
+   孤儿文件或登记路径暂缺，缺片检查会保守拒绝整单。当前按“已提交数据才计数”的语义
+   优先，未实现启动时自动对账修复。
+4. **同号重传不改变 `latest_seq`**（仍取历史最大值）；这是原有契约，未在本次调整。
+5. **无鉴权/多通道/生命周期管理**、**不强制等长/分片上传**等原有边界保持不变，详见
+   README 与各接口文档。
+6. 未创建 git 提交（用户未要求），改动均在当前工作区。
 
 ---
 
 ## 4. 结论
 
-需求中的每条业务规则均已实现并通过自动化/手工实测：连续编号片段接收与 N 段循环轮转、
-按最新片号 ±2 保全、同号幂等返回原单、去重片数配额与重叠共用、待录占名额、缺旧片/名额
-不足整单退回且不影响录制与既有单、轮转后保全副本字节可取回（SHA-256 逐字节验证）、
-五段齐备才开放 ZIP 下载、名额与保全写入字节查询、Docker Compose 与可操作样例齐备。
-核心验证结果：自包含冒烟 **129/129**、外部模式 **125/125**、curl 走查脚本零错误且
-字节校验通过、进程重启后元数据与字节完全保留。唯一未在本环境完成的是真实 Docker 构建/
-启动（环境缺容器运行时），已在第 2.1/3.1 节说明并给出复跑命令。
+本次把保全从“复制副本”改为“共用原片 + 轮转/重传时改名独占”：开单与补片不再产生额外
+写盘，重叠与待录名额规则不变，轮转和同号重传后旧单仍取回当时字节，旧卷可直接启动。
+`/api/stats` 同时给出额外写入字节与保全当前多占字节，失败路径不污染既有数据与统计。
+自包含冒烟 **161/161**、curl 全流程（含开单、补片、轮转、同号重传）零错误，旧卷迁移
+实测通过；唯一未做的是本环境无法执行的 Docker 构建/启动。

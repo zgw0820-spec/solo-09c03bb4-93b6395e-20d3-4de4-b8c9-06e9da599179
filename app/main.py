@@ -8,7 +8,7 @@ Recording / ingestion
     GET  /api/segments/latest       Highest recorded sequence number
     GET  /api/segments              Segments currently in the ring
     GET  /api/segments/{seq}        Metadata + where the bytes live
-    GET  /api/segments/{seq}/raw    Original bytes (preserve copy preferred)
+    GET  /api/segments/{seq}/raw    Original bytes (preserved source preferred)
 
 Preservation orders
     POST /api/orders                Create order for anchor +/- 2 (idempotent)

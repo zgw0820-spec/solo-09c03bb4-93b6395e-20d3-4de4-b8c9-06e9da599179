@@ -3,17 +3,32 @@
 Layout under ``DATA_DIR``::
 
     ring/seg-000000000001.bin      # circular recording area (newest N)
-    preserve/seg-000000000001.bin   # one immutable copy per preserved seq
+    preserve/seg-000000000001.bin   # exclusive preserved files (detached on
+                                     # rotation / same-number re-upload)
     tmp/                             # upload / export temp files
     state.db                         # SQLite metadata
 
 The recording ring and the preservation store are independent: rotating a
-segment out of ``ring/`` never touches the copy in ``preserve/``, so bytes of
-accepted orders remain retrievable forever (within the configured volume).
+segment out of ``ring/`` never touches the bytes of an accepted order, so
+orders remain retrievable forever (within the configured volume).
+
+Preservation shares bytes with the recording ring instead of copying them.
+When an order is accepted (or a pending segment arrives), the ring file is
+registered as the preserved copy in place (``shared=1``) - no second disk
+write. Only when the ring would discard or overwrite those bytes (rotation or
+a same-sequence re-upload) is the file atomically moved into ``preserve/``
+(a rename, still no rewrite). Legacy volumes that already contain independent
+copies keep working unchanged.
 
 Quota is counted as the number of DISTINCT segment sequence numbers covered by
 all accepted orders. Overlapping order windows share a segment and therefore
-pay the quota (and the preservation byte cost) only once.
+pay the quota only once. Two byte counters are reported:
+
+* ``preserved_bytes_written`` - bytes physically written into ``preserve/``
+  by preservation (legacy copies count; shared/moved bytes do not).
+* ``preserved_bytes_extra`` - bytes preservation currently occupies on its
+  own (exclusive preserve files, including legacy copies); shared ring files
+  count as zero.
 """
 from __future__ import annotations
 
@@ -176,14 +191,19 @@ class ArchiveStore:
                     ingested_at TEXT NOT NULL
                 );
 
-                -- One immutable byte copy per sequence that has been
-                -- preserved for at least one accepted order.
+                -- One preserved byte source per sequence covered by accepted
+                -- orders. ``shared=1`` means the bytes are the live ring file
+                -- at ``path`` (no extra copy); ``shared=0`` means an
+                -- independent file in preserve/ (legacy copies or files moved
+                -- out of the ring on rotation / overwrite).
                 CREATE TABLE IF NOT EXISTS preserved_segments (
                     seq          INTEGER PRIMARY KEY,
                     size         INTEGER NOT NULL,
                     sha256       TEXT NOT NULL,
                     path         TEXT NOT NULL,
-                    preserved_at TEXT NOT NULL
+                    preserved_at TEXT NOT NULL,
+                    shared       INTEGER NOT NULL DEFAULT 0,
+                    bytes_written INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS orders (
@@ -204,6 +224,33 @@ class ArchiveStore:
                 CREATE INDEX IF NOT EXISTS idx_order_segments_seq
                     ON order_segments(seq);
                 """
+            )
+            self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        """Bring legacy volumes (pre-shared-byte schema) up to date.
+
+        Old volumes kept an independent copy in preserve/ per covered
+        sequence; those become ``shared=0`` / ``bytes_written=size`` legacy
+        records and remain fully usable.
+        """
+        cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(preserved_segments)")
+        }
+        if "shared" not in cols:
+            self.conn.execute(
+                "ALTER TABLE preserved_segments "
+                "ADD COLUMN shared INTEGER NOT NULL DEFAULT 0"
+            )
+        if "bytes_written" not in cols:
+            self.conn.execute(
+                "ALTER TABLE preserved_segments "
+                "ADD COLUMN bytes_written INTEGER NOT NULL DEFAULT 0"
+            )
+            # Every pre-existing row was a real independent copy.
+            self.conn.execute(
+                "UPDATE preserved_segments SET bytes_written = size"
             )
 
     def _meta_get_int(self, key: str) -> int | None:
@@ -231,12 +278,17 @@ class ArchiveStore:
     def raw_bytes_path(self, seq: int) -> Path | None:
         """Return the best available on-disk path for a segment's bytes.
 
-        Preservation copy wins (it survives rotation); otherwise the ring
-        copy is served while it is still in the recording area.
+        A preserved source (shared ring file or exclusive preserve file) wins
+        because it is immutable; the ring file is the fallback while present.
         """
-        preserved = self.preserve_path(seq)
-        if preserved.is_file():
-            return preserved
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT path FROM preserved_segments WHERE seq = ?", (seq,)
+            ).fetchone()
+        if row is not None:
+            preserved = Path(row["path"])
+            if preserved.is_file():
+                return preserved
         ring = self.ring_path(seq)
         if ring.is_file():
             return ring
@@ -246,135 +298,193 @@ class ArchiveStore:
     def commit_upload(
         self, seq: int, tmp_path: Path, size: int, sha256: str
     ) -> dict[str, Any]:
-        """Publish a streamed upload: move into the ring, fan out to
-        preservation stores of accepted orders, rotate the ring, refresh
+        """Publish a streamed upload: move into the ring, register pending
+        preservation against the same ring file, rotate the ring, refresh
         order statuses."""
         if seq < 1:
             raise StoreError(f"segment seq must be >= 1, got {seq}")
         tmp_path = Path(tmp_path)
-        with self._lock, self._tx():
-            ring_target = self.ring_path(seq)
-            try:
-                os.replace(tmp_path, ring_target)
-            except OSError:
-                tmp_path.unlink(missing_ok=True)
-                raise
-
-            ts = now_iso()
-            self.conn.execute(
-                "INSERT INTO segments(seq, size, sha256, ingested_at) "
-                "VALUES(?, ?, ?, ?) "
-                "ON CONFLICT(seq) DO UPDATE SET size = excluded.size, "
-                "sha256 = excluded.sha256, ingested_at = excluded.ingested_at",
-                (seq, size, sha256, ts),
-            )
-
-            previous_latest = self._meta_get_int("latest_seq")
-            latest_seq = seq if previous_latest is None else max(previous_latest, seq)
-            self._meta_set("latest_seq", latest_seq)
-
-            # Fan the just-arrived segment out to any accepted order waiting
-            # for it. Done BEFORE ring rotation so the source is sure to exist.
-            copied: list[int] = []
-            covered = self.conn.execute(
-                "SELECT 1 FROM order_segments WHERE seq = ? LIMIT 1", (seq,)
-            ).fetchone()
-            already_preserved = self.conn.execute(
-                "SELECT 1 FROM preserved_segments WHERE seq = ?", (seq,)
-            ).fetchone()
-            if covered is not None and already_preserved is None:
-                if self._copy_ring_to_preserve_locked(seq, expected_sha=sha256):
-                    copied.append(seq)
-
-            # Circular retention: drop ring segments at or below the cutoff.
-            cutoff = latest_seq - config.RING_KEEP_SEGMENTS
-            evicted: list[int] = []
-            if cutoff >= 0:
-                old_rows = self.conn.execute(
+        with self._lock:
+            # Bytes already preserved must survive a same-number re-upload:
+            # detach the old ring file into preserve/ (rename, no rewrite)
+            # before the new upload replaces it. Committed separately so the
+            # old order stays retrievable even if the upload later fails.
+            # Do the same for every preserved ring file this upload rotates
+            # away (renames are not transactional).
+            latest = self._meta_get_int("latest_seq")
+            next_latest = seq if latest is None else max(latest, seq)
+            cutoff = next_latest - config.RING_KEEP_SEGMENTS
+            evict_seqs = [
+                row["seq"]
+                for row in self.conn.execute(
                     "SELECT seq FROM segments WHERE seq <= ? ORDER BY seq",
                     (cutoff,),
                 ).fetchall()
-                for row in old_rows:
-                    old_seq = row["seq"]
-                    try:
-                        self.ring_path(old_seq).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    self.conn.execute("DELETE FROM segments WHERE seq = ?", (old_seq,))
-                    evicted.append(old_seq)
+            ] if cutoff >= 0 else []
+            with self._tx():
+                try:
+                    self._detach_shared_locked(seq)
+                    for old_seq in evict_seqs:
+                        self._detach_shared_locked(old_seq)
+                except OSError as exc:
+                    # Could not move preserved bytes out of the ring: abort
+                    # before anything can overwrite/delete them.
+                    raise StoreError(
+                        f"cannot detach preserved segment before upload: {exc}"
+                    ) from exc
 
-            # Refresh completeness of every order touching this segment.
-            order_ids = [
-                row["order_id"]
-                for row in self.conn.execute(
-                    "SELECT DISTINCT order_id FROM order_segments WHERE seq = ?",
-                    (seq,),
-                ).fetchall()
-            ]
-            for order_id in order_ids:
-                self._refresh_order_status_locked(order_id)
+            with self._tx():
+                ring_target = self.ring_path(seq)
+                try:
+                    os.replace(tmp_path, ring_target)
+                except OSError:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
 
-            ring_summary = self._ring_summary_locked()
-            return {
-                "seq": seq,
-                "size": size,
-                "sha256": sha256,
-                "latest_seq": latest_seq,
-                "evicted_seqs": evicted,
-                "copied_to_preserve": copied,
-                "ring": ring_summary,
-            }
+                ts = now_iso()
+                self.conn.execute(
+                    "INSERT INTO segments(seq, size, sha256, ingested_at) "
+                    "VALUES(?, ?, ?, ?) "
+                    "ON CONFLICT(seq) DO UPDATE SET size = excluded.size, "
+                    "sha256 = excluded.sha256, ingested_at = excluded.ingested_at",
+                    (seq, size, sha256, ts),
+                )
 
-    # -- preservation copies ---------------------------------------------- #
-    def _copy_ring_to_preserve_locked(
+                previous_latest = self._meta_get_int("latest_seq")
+                latest_seq = seq if previous_latest is None else max(
+                    previous_latest, seq
+                )
+                self._meta_set("latest_seq", latest_seq)
+
+                # A just-arrived segment covered by a waiting order is
+                # preserved by registering the ring file in place: zero extra
+                # disk writes. Rotation / re-upload later detaches it.
+                shared: list[int] = []
+                covered = self.conn.execute(
+                    "SELECT 1 FROM order_segments WHERE seq = ? LIMIT 1", (seq,)
+                ).fetchone()
+                if covered is not None and self._register_shared_locked(
+                    seq, expected_sha=sha256
+                ):
+                    shared.append(seq)
+
+                # Circular retention: drop ring segments at or below the cutoff.
+                # Preserved shared files were detached above.
+                evicted: list[int] = []
+                if cutoff >= 0:
+                    old_rows = self.conn.execute(
+                        "SELECT seq FROM segments WHERE seq <= ? ORDER BY seq",
+                        (cutoff,),
+                    ).fetchall()
+                    for row in old_rows:
+                        old_seq = row["seq"]
+                        # A shared preservation source that is being rotated
+                        # out is moved (renamed) into preserve/ first; the
+                        # caller detached preserved seqs in a prior commit.
+                        self._detach_shared_locked(old_seq)
+                        try:
+                            self.ring_path(old_seq).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        self.conn.execute(
+                            "DELETE FROM segments WHERE seq = ?", (old_seq,)
+                        )
+                        evicted.append(old_seq)
+
+                # Refresh completeness of every order touching this segment.
+                order_ids = [
+                    row["order_id"]
+                    for row in self.conn.execute(
+                        "SELECT DISTINCT order_id FROM order_segments WHERE seq = ?",
+                        (seq,),
+                    ).fetchall()
+                ]
+                for order_id in order_ids:
+                    self._refresh_order_status_locked(order_id)
+
+                ring_summary = self._ring_summary_locked()
+                return {
+                    "seq": seq,
+                    "size": size,
+                    "sha256": sha256,
+                    "latest_seq": latest_seq,
+                    "evicted_seqs": evicted,
+                    "copied_to_preserve": [],
+                    "shared_to_preserve": shared,
+                    "ring": ring_summary,
+                }
+
+    # -- preservation sources --------------------------------------------- #
+    def _preserved_row_locked(self, seq: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM preserved_segments WHERE seq = ?", (seq,)
+        ).fetchone()
+
+    def _register_shared_locked(
         self, seq: int, expected_sha: str | None = None
     ) -> bool:
-        """Copy ``ring/seg-{seq}`` into the preserve store atomically.
+        """Register the live ring file as the preserved source (no write).
 
-        Returns True when a new byte copy was written. The copy is hashed so
-        the registered checksum refers to the preserved bytes themselves.
+        Returns True when a new preservation record was added. The row is
+        exclusive only once rotation or a re-upload moves the file into
+        ``preserve/``; until then it shares the ring bytes (zero extra bytes).
         """
+        existing = self._preserved_row_locked(seq)
+        if existing is not None:
+            return False
         src = self.ring_path(seq)
-        dst = self.preserve_path(seq)
-        if not src.is_file():
+        row = self.conn.execute(
+            "SELECT size, sha256 FROM segments WHERE seq = ?", (seq,)
+        ).fetchone()
+        if row is None or not src.is_file():
             return False
-        if dst.is_file() and self.conn.execute(
-            "SELECT 1 FROM preserved_segments WHERE seq = ?", (seq,)
-        ).fetchone():
+        if src.stat().st_size != row["size"]:
             return False
-
-        tmp_dst = config.PRESERVE_DIR / f".copy-{segment_filename(seq)}-{uuid.uuid4().hex}.tmp"
-        digest = hashlib.sha256()
-        size = 0
-        try:
-            with src.open("rb") as fin, tmp_dst.open("wb") as fout:
-                while True:
-                    chunk = fin.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    fout.write(chunk)
-                    digest.update(chunk)
-                    size += len(chunk)
-                fout.flush()
-                os.fsync(fout.fileno())
-            os.replace(tmp_dst, dst)
-        except OSError:
-            tmp_dst.unlink(missing_ok=True)
-            raise
-
-        actual_sha = digest.hexdigest()
-        if expected_sha is not None and actual_sha != expected_sha:
-            # Preserved bytes must be byte-identical to the upload.
-            dst.unlink(missing_ok=True)
-            raise StoreError(
-                f"checksum mismatch while preserving seq={seq}: "
-                f"upload={expected_sha} copy={actual_sha}"
-            )
-
+        if expected_sha is not None and row["sha256"] != expected_sha:
+            return False
         self.conn.execute(
-            "INSERT OR IGNORE INTO preserved_segments(seq, size, sha256, path, preserved_at) "
-            "VALUES(?, ?, ?, ?, ?)",
-            (seq, size, actual_sha, str(dst), now_iso()),
+            "INSERT INTO preserved_segments"
+            "(seq, size, sha256, path, preserved_at, shared, bytes_written) "
+            "VALUES(?, ?, ?, ?, ?, 1, 0)",
+            (seq, row["size"], row["sha256"], str(src), now_iso()),
+        )
+        return True
+
+    def _detach_shared_locked(self, seq: int) -> bool:
+        """Move a shared preserved ring file into ``preserve/`` (rename only).
+
+        Used before rotation deletes it or a same-number upload overwrites it,
+        so the original order keeps the exact preserved bytes. The rename adds
+        no bytes written; the file becomes preservation-exclusive afterwards.
+        """
+        row = self._preserved_row_locked(seq)
+        if row is None or not row["shared"]:
+            return False
+        src = Path(row["path"])
+        if not src.is_file():
+            # A previous detach may have renamed the file but not committed
+            # its DB update. Recover by adopting the deterministic target if
+            # it holds the preserved bytes.
+            dst = self.preserve_path(seq)
+            if dst.is_file():
+                self.conn.execute(
+                    "UPDATE preserved_segments SET path = ?, shared = 0 "
+                    "WHERE seq = ?",
+                    (str(dst), seq),
+                )
+                return True
+            return False
+        dst = self.preserve_path(seq)
+        if dst.exists():
+            # Never overwrite a foreign/orphan file; keep the deterministic
+            # name for the common case and fall back to a unique one.
+            dst = config.PRESERVE_DIR / (
+                f"seg-{seq:012d}-{uuid.uuid4().hex}.bin"
+            )
+        os.replace(src, dst)
+        self.conn.execute(
+            "UPDATE preserved_segments SET path = ?, shared = 0 WHERE seq = ?",
+            (str(dst), seq),
         )
         return True
 
@@ -399,18 +509,23 @@ class ArchiveStore:
 
             latest_seq = self._meta_get_int("latest_seq")
 
-            # 1) Missing-old check: every window seq that should already have
-            #    been recorded (seq <= latest) must still have retrievable
-            #    bytes — either in the ring or in an existing preserve copy.
+            # Missing-old check: every window seq that should already have
+            # been recorded (seq <= latest) must still have a retrievable
+            # byte source. A row alone is not enough: a preserved row whose
+            # file is gone or a ring row whose file is gone counts as missing.
             missing: list[int] = []
             for seq in window:
                 preserved = self.conn.execute(
-                    "SELECT 1 FROM preserved_segments WHERE seq = ?", (seq,)
+                    "SELECT path FROM preserved_segments WHERE seq = ?", (seq,)
                 ).fetchone()
                 in_ring = self.conn.execute(
                     "SELECT 1 FROM segments WHERE seq = ?", (seq,)
                 ).fetchone()
-                if preserved is not None or in_ring is not None:
+                has_bytes = (
+                    (preserved is not None and Path(preserved["path"]).is_file())
+                    or (in_ring is not None and self.ring_path(seq).is_file())
+                )
+                if has_bytes:
                     continue
                 if latest_seq is None or seq <= latest_seq:
                     missing.append(seq)
@@ -450,14 +565,17 @@ class ArchiveStore:
                     (order_id, seq, offset),
                 )
 
-            # 4) Materialise every already-available segment into the preserve
-            #    store now. Future segments are copied by the upload hook.
+            # 4) Register every already-available window segment as preserved
+            #    against the shared ring bytes (no disk write). Future segments
+            #    are registered by the upload hook. A segment with no live ring
+            #    file must already have an independent preserve source (the
+            #    missing-old check above guarantees retrievability).
             for seq in window:
                 already = self.conn.execute(
                     "SELECT 1 FROM preserved_segments WHERE seq = ?", (seq,)
                 ).fetchone()
                 if already is None:
-                    self._copy_ring_to_preserve_locked(seq)
+                    self._register_shared_locked(seq)
 
             self._refresh_order_status_locked(order_id)
             return self._order_detail_locked(order_id, replayed=False)
@@ -491,7 +609,8 @@ class ArchiveStore:
             raise OrderNotFound(order_id)
         rows = self.conn.execute(
             "SELECT os.seq AS seq, os.offset_ AS offset_, "
-            "ps.size AS size, ps.sha256 AS sha256, ps.preserved_at AS preserved_at "
+            "ps.size AS size, ps.sha256 AS sha256, ps.preserved_at AS preserved_at, "
+            "ps.shared AS shared "
             "FROM order_segments os "
             "LEFT JOIN preserved_segments ps ON ps.seq = os.seq "
             "WHERE os.order_id = ? ORDER BY os.offset_",
@@ -505,6 +624,7 @@ class ArchiveStore:
                 "size": row["size"],
                 "sha256": row["sha256"],
                 "preserved_at": row["preserved_at"],
+                "shared_with_ring": bool(row["shared"]),
             }
             for row in rows
         ]
@@ -537,13 +657,15 @@ class ArchiveStore:
             return [self._order_detail_locked(oid, replayed=False) for oid in ids]
 
     def order_preserved_files(self, order_id: str) -> list[dict[str, Any]]:
-        """Return the actual preserved files backing a ready order."""
+        """Return the actual byte sources backing a ready order."""
         detail = self.get_order(order_id)
         if not detail["ready"]:
             raise OrderNotReady(order_id, detail["pending_seqs"])
         files: list[dict[str, Any]] = []
         for seg in detail["segments"]:
-            path = self.preserve_path(seg["seq"])
+            with self._lock:
+                row = self._preserved_row_locked(seg["seq"])
+            path = Path(row["path"]) if row is not None else self.preserve_path(seg["seq"])
             if not path.is_file():  # defensive: DB says preserved but file gone
                 raise OrderNotReady(order_id, [seg["seq"]])
             files.append(
@@ -617,7 +739,8 @@ class ArchiveStore:
                 (seq,),
             ).fetchone()
             preserved = self.conn.execute(
-                "SELECT seq, size, sha256, preserved_at FROM preserved_segments WHERE seq = ?",
+                "SELECT seq, size, sha256, preserved_at, shared, bytes_written "
+                "FROM preserved_segments WHERE seq = ?",
                 (seq,),
             ).fetchone()
             return {
@@ -656,7 +779,10 @@ class ArchiveStore:
                 ).fetchall()
             ]
             pres = self.conn.execute(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes "
+                "SELECT COUNT(*) AS n, "
+                "COALESCE(SUM(CASE WHEN shared = 0 THEN 1 ELSE 0 END), 0) AS exclusive_n, "
+                "COALESCE(SUM(bytes_written), 0) AS bytes_written, "
+                "COALESCE(SUM(CASE WHEN shared = 0 THEN size ELSE 0 END), 0) AS bytes_extra "
                 "FROM preserved_segments"
             ).fetchone()
             orders = self.conn.execute(
@@ -679,10 +805,16 @@ class ArchiveStore:
                     "used_segments": used,
                     "remaining_segments": max(0, quota - used),
                     "reserved_unique_seqs": reserved_seqs,
+                    # Preserved sequences include those sharing the ring file.
                     "preserved_segment_count": pres["n"],
-                    # Extra bytes physically written into the preservation
-                    # store (one copy per unique preserved segment).
-                    "preserved_bytes_written": pres["bytes"],
+                    "preserved_exclusive_count": pres["exclusive_n"],
+                    # Bytes physically written into preserve/ by preservation.
+                    # Shared ring files cost 0; legacy independent copies and
+                    # files detached on rotation count their size.
+                    "preserved_bytes_written": pres["bytes_written"],
+                    # Bytes preservation currently occupies on its own
+                    # (exclusive preserve files only; shared files count 0).
+                    "preserved_bytes_extra": pres["bytes_extra"],
                     "orders_total": orders["total"] or 0,
                     "orders_complete": orders["complete"] or 0,
                 },
